@@ -1,27 +1,24 @@
-# Reusable conformance check — detects template/contract drift.
+# Dérive par rapport au gabarit + audit de conformité plateforme, à CHAQUE push
+# et PR. Autonome : le gabarit et le core sont privés, on les récupère avec
+# CORE_REPO_TOKEN plutôt que d'appeler un workflow réutilisable entre dépôts.
 #
-# NOTE: this template repo is PRIVATE, so the cross-repo `uses:` form below
-# only works if you enable Settings → Actions → General → Access →
-# "Accessible from repositories owned by …" on THIS repo. If you'd rather not,
-# use the SELF-CONTAINED caller (checks the template out with CORE_REPO_TOKEN) —
-# see redstars-ludo/.github/workflows/conformance.yml for the working example.
+# Deux voyants, volontairement différents :
 #
-# Cross-repo (needs the Access setting):
-#   name: Conformance
-#   on: [push, pull_request, workflow_dispatch]
-#   jobs:
-#     check:
-#       uses: delminator/redstars-app-template/.github/workflows/conformance.yml@main
+#   1. conformance.mjs — dérive gabarit / contrat. ⚠ (en retard) passe, ✗ échoue.
 #
-# It checks the calling app against the template + the current contract
-# and reports drift. ⚠ (behind) passes; ✗ (broken) fails the job.
-name: Conformance (reusable)
-
-on:
-  workflow_call:
-
+#   2. appaudit — les règles plateforme (docs/APP_CONFORMANCE.md). Seules les
+#      règles VERROUILLÉES font échouer ; les constats bloquants hérités
+#      s'affichent en warning avec un décompte par règle. La liste verrouillée
+#      vit dans le core (scripts/audit-gate.sh) et nulle part ailleurs : recopiée
+#      dans chaque dépôt, elle finirait par mentir.
+#
+# L'audit ENTIER reste exigé pour la promotion vers staging
+# (redstars-core/.github/workflows/promote-staging.yml). Ici c'est un cliquet :
+# ce qui est vert sur toute la flotte ne peut plus régresser.
+name: Conformance
+on: [push, pull_request, workflow_dispatch]
 jobs:
-  conformance:
+  check:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout the app
@@ -29,11 +26,22 @@ jobs:
         with:
           path: app
 
-      - name: Checkout the template
+      - name: Checkout the template (private → CORE_REPO_TOKEN)
         uses: actions/checkout@v4
         with:
           repository: delminator/redstars-app-template
+          token: ${{ secrets.CORE_REPO_TOKEN }}
           path: template
+
+      - name: Checkout the core (private → CORE_REPO_TOKEN)
+        uses: actions/checkout@v4
+        with:
+          repository: delminator/redstars-core
+          token: ${{ secrets.CORE_REPO_TOKEN }}
+          path: core
+          sparse-checkout: |
+            apps/backend
+            scripts
 
       - uses: actions/setup-node@v4
         with:
@@ -48,5 +56,31 @@ jobs:
         working-directory: app/ui
         run: pnpm install --frozen-lockfile || pnpm install || true
 
-      - name: Run conformance check
+      - name: Template / contract drift
         run: node template/scripts/conformance.mjs app
+
+      # !cancelled() : un voyant ne doit pas masquer l'autre. Si la dérive
+      # gabarit échoue, on veut TOUT DE MÊME le rapport d'audit — sinon un dépôt
+      # en dérive n'a aucun signal sur les règles plateforme.
+      - uses: actions/setup-go@v5
+        if: ${{ !cancelled() }}
+        with:
+          go-version-file: core/apps/backend/go.mod
+          cache-dependency-path: core/apps/backend/go.sum
+
+      # -skip-tests : les tests de l'app sont l'affaire de sa propre CI ; l'audit
+      # dynamique (routes jouées en member/collaborator/admin) tourne quand même.
+      # `|| true` : l'audit sort non-zéro dès qu'il reste un constat bloquant
+      # hérité. On le laisse écrire son rapport — c'est le verrou qui décide.
+      - name: Platform audit
+        if: ${{ !cancelled() }}
+        working-directory: core/apps/backend
+        run: |
+          go run ./cmd/appaudit -backend . \
+            -json "$GITHUB_WORKSPACE/audit.json" \
+            -md "$GITHUB_STEP_SUMMARY" \
+            -skip-tests "$GITHUB_WORKSPACE/app" || true
+
+      - name: Audit gate (cliquet — la liste verrouillée vit dans le core)
+        if: ${{ !cancelled() }}
+        run: core/scripts/audit-gate.sh audit.json
