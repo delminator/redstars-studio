@@ -59,7 +59,11 @@ jobs:
       - name: Template / contract drift
         run: node template/scripts/conformance.mjs app
 
+      # !cancelled() : un voyant ne doit pas masquer l'autre. Si la dérive
+      # gabarit échoue, on veut TOUT DE MÊME le rapport d'audit — sinon un dépôt
+      # en dérive n'a aucun signal sur les règles plateforme.
       - uses: actions/setup-go@v5
+        if: ${{ !cancelled() }}
         with:
           go-version-file: core/apps/backend/go.mod
           cache-dependency-path: core/apps/backend/go.sum
@@ -69,6 +73,7 @@ jobs:
       # `|| true` : l'audit sort non-zéro dès qu'il reste un constat bloquant
       # hérité. On le laisse écrire son rapport — c'est le verrou qui décide.
       - name: Platform audit
+        if: ${{ !cancelled() }}
         working-directory: core/apps/backend
         run: |
           go run ./cmd/appaudit -backend . \
@@ -77,4 +82,5 @@ jobs:
             -skip-tests "$GITHUB_WORKSPACE/app" || true
 
       - name: Audit gate (cliquet — la liste verrouillée vit dans le core)
+        if: ${{ !cancelled() }}
         run: core/scripts/audit-gate.sh audit.json
